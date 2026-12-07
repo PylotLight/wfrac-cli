@@ -1,0 +1,34 @@
+{
+  "name": "wfrac-cli",
+  "version": "0.1.0",
+  "description": "Pure-Bun CLI for Mitsubishi WF-RAC (Smart M-Air / beaver) air conditioners on the LAN — status, temperatures, and local control with interactive, pretty, and JSON output modes.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "mitsubishi",
+    "wf-rac",
+    "smart-m-air",
+    "aircon",
+    "hvac",
+    "bun",
+    "cli",
+    "smarthome",
+    "mdns"
+  ],
+  "homepage": "https://github.com/PylotLight/wfrac-cli#readme",
+  "bugs": "https://github.com/PylotLight/wfrac-cli/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PylotLight/wfrac-cli.git"
+  },
+  "bin": {
+    "wfrac": "./src/cli.ts"
+  },
+  "scripts": {
+    "start": "bun run src/cli.ts",
+    "test": "bun test"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  }
+}

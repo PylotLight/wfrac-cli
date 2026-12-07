@@ -1,0 +1,8 @@
+node_modules/
+bun.lockb
+config.json
+client.json
+cache.json
+.wfrac-home/
+*.log
+.DS_Store
