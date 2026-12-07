@@ -95,19 +95,70 @@ export async function ensureConfigDir(): Promise<void> {
 
 export async function saveConfig(config: ConfigFile): Promise<void> {
   await ensureConfigDir();
-  await writeJson(configPath(), config);
+  // Invariant: the file can never contain two names for the same unit
+  // (same IP or airconId). Collapse before writing, every write path.
+  const { config: collapsed } = collapseDuplicateDevices(config);
+  await writeJson(configPath(), collapsed);
+}
+
+/**
+ * Collapse config entries that point at the same physical unit (same IP or
+ * same airconId), keeping the last-defined name for each unit. Used by
+ * saveConfig so duplicates can never be written through the tool.
+ */
+export function collapseDuplicateDevices(config: ConfigFile): {
+  config: ConfigFile;
+  removed: string[];
+} {
+  const result: Record<string, DeviceConfig> = {};
+  const keep = new Map<string, string>();
+  const removed: string[] = [];
+  for (const [name, dev] of Object.entries(config.devices ?? {})) {
+    const keys = [
+      dev.ip ? `ip:${dev.ip}` : null,
+      dev.airconId ? `id:${normalizeId(dev.airconId)}` : null,
+    ].filter((k): k is string => k !== null);
+    const dupNames = new Set<string>();
+    for (const k of keys) {
+      const prior = keep.get(k);
+      if (prior && prior !== name) dupNames.add(prior);
+    }
+    for (const dup of dupNames) {
+      delete result[dup];
+      removed.push(dup);
+      for (const [k, v] of [...keep]) if (v === dup) keep.delete(k);
+    }
+    result[name] = dev;
+    for (const k of keys) keep.set(k, name);
+  }
+  return { config: { ...config, devices: result }, removed };
 }
 
 export async function upsertDevice(
   name: string,
   ip: string,
   airconId?: string,
-): Promise<ConfigFile> {
+): Promise<{ config: ConfigFile; replaced: string[] }> {
   const config = await loadConfig();
   config.devices ??= {};
+  // Same physical unit already configured under another name (same IP or
+  // airconId)? Rename/replace that entry instead of duplicating the device.
+  const replaced: string[] = [];
+  for (const [existing, dev] of Object.entries(config.devices)) {
+    if (existing === name) continue;
+    const sameIp = dev.ip === ip;
+    const sameId =
+      airconId !== undefined &&
+      dev.airconId !== undefined &&
+      normalizeId(dev.airconId) === normalizeId(airconId);
+    if (sameIp || sameId) {
+      delete config.devices[existing];
+      replaced.push(existing);
+    }
+  }
   config.devices[name] = { ip, ...(airconId ? { airconId } : {}) };
   await saveConfig(config);
-  return config;
+  return { config, replaced };
 }
 
 export async function removeDevice(name: string): Promise<boolean> {
@@ -202,7 +253,9 @@ export async function resolveTarget(arg?: string): Promise<ResolvedTarget> {
 }
 
 export async function configuredTargets(): Promise<ResolvedTarget[]> {
-  const config = await loadConfig();
+  // Dedupe in-memory so `status all` never polls the same unit twice,
+  // even if the config file still contains duplicate entries.
+  const { config } = collapseDuplicateDevices(await loadConfig());
   const out: ResolvedTarget[] = [];
   for (const [name, d] of Object.entries(config.devices ?? {})) {
     if (d.ip) out.push({ ip: d.ip, airconId: d.airconId, name });

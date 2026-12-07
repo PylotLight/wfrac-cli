@@ -312,6 +312,34 @@ async function setupWizard(ctx: Ctx, preseed?: { name?: string; ip?: string }): 
   const client = new WfracClient(await loadIdentity());
   const added: string[] = [];
   for (;;) {
+    // Existing devices first: rename in place rather than re-adding a duplicate.
+    if (!preseed) {
+      const existing = await configuredTargets();
+      if (existing.length) {
+        console.log("Configured devices:");
+        existing.forEach((t, i) => console.log(`  ${i + 1}) ${t.name ?? t.ip} (${t.ip})`));
+        const choice = await ask(
+          "Enter a number to rename, Enter to add a new device, or q to finish: ",
+        );
+        if (choice === null || /^q(uit)?$/i.test(choice.trim())) break;
+        const n = Number(choice.trim());
+        if (Number.isInteger(n) && n >= 1 && n <= existing.length) {
+          const oldName = existing[n - 1].name ?? existing[n - 1].ip;
+          const a = await ask(`New name for '${oldName}' [keep]: `);
+          if (a === null) break;
+          const newName = a.trim();
+          if (newName && newName !== oldName) {
+            await renameDevice(oldName, newName);
+            console.log(`Renamed '${oldName}' -> '${newName}'`);
+            added.push(newName);
+          } else {
+            console.log(`Kept '${oldName}'`);
+          }
+          continue;
+        }
+        // Empty / non-number: fall through to the add-new-device flow.
+      }
+    }
     let name = preseed?.name;
     let ip = preseed?.ip;
     preseed = undefined;
@@ -342,11 +370,11 @@ async function setupWizard(ctx: Ctx, preseed?: { name?: string; ip?: string }): 
       const a = await ask("Save anyway? [y/N]: ");
       if (!a || !/^y/i.test(a.trim())) break;
     }
-    await upsertDevice(name, ip, airconId);
+    const { replaced } = await upsertDevice(name, ip, airconId);
     added.push(name);
     console.log(`Saved '${name}' -> ${ip} in config`);
-    const again = await ask("Add another device? [y/N]: ");
-    if (again === null || !/^y/i.test(again.trim())) break;
+    for (const old of replaced) console.log(`(renamed existing '${old}' for same device)`);
+    // Loop back to the menu: rename another, add another, or q to finish.
   }
   return added;
 }
@@ -400,12 +428,16 @@ async function execute(argv: string[], ctx: Ctx): Promise<void> {
       } catch (e) {
         probeError = e instanceof Error ? e.message : String(e);
       }
-      await upsertDevice(name, ip, airconId);
+      const { replaced } = await upsertDevice(name, ip, airconId);
       added = [name];
       if (opts.json) {
         console.log(
           JSON.stringify(
-            { added: [{ name, ip, airconId: airconId ?? null, probeError: probeError ?? null }] },
+            {
+              added: [
+                { name, ip, airconId: airconId ?? null, probeError: probeError ?? null, replaced },
+              ],
+            },
             null,
             2,
           ),
@@ -413,7 +445,8 @@ async function execute(argv: string[], ctx: Ctx): Promise<void> {
       } else {
         console.log(
           `Saved '${name}' -> ${ip}${airconId ? ` (${airconId})` : ""}` +
-            (probeError ? ` — warning: probe failed: ${probeError}` : ""),
+            (probeError ? ` — warning: probe failed: ${probeError}` : "") +
+            (replaced.length ? ` (renamed existing: ${replaced.join(", ")})` : ""),
         );
       }
       return;
@@ -472,23 +505,32 @@ async function execute(argv: string[], ctx: Ctx): Promise<void> {
       return;
     }
     if (sub === "add") {
-      const [, name, ip] = args;
+      // Name may contain spaces ("Living Room"): ip is the last non-flag arg.
+      const rest = args.slice(1).filter((a) => a !== "--probe");
+      const ip = rest[rest.length - 1];
+      const name = rest.slice(0, -1).join(" ").trim();
       if (!name || !ip) throw new Error("usage: config add <name> <ip> [--probe]");
-      if (!/^[A-Za-z0-9_.-]+$/.test(name)) throw new Error(`invalid device name '${name}'`);
+      if (name.startsWith("-")) throw new Error(`invalid device name '${name}'`);
       if (!isIpv4(ip)) throw new Error(`'${ip}' is not a valid IPv4 address`);
       let airconId: string | undefined;
       if (args.includes("--probe")) {
         const client = new WfracClient(await loadIdentity());
         airconId = (await client.deviceInfo(ip)).airconId;
       }
-      await upsertDevice(name, ip, airconId);
+      const { replaced } = await upsertDevice(name, ip, airconId);
       if (opts.json)
-        console.log(JSON.stringify({ added: { name, ip, airconId: airconId ?? null } }, null, 2));
-      else console.log(`Added '${name}' -> ${ip}`);
+        console.log(
+          JSON.stringify({ added: { name, ip, airconId: airconId ?? null, replaced } }, null, 2),
+        );
+      else
+        console.log(
+          `Added '${name}' -> ${ip}` +
+            (replaced.length ? ` (renamed existing: ${replaced.join(", ")})` : ""),
+        );
       return;
     }
     if (sub === "remove") {
-      const name = args[1];
+      const name = args.slice(1).join(" ").trim();
       if (!name) throw new Error("usage: config remove <name>");
       if (!(await removeDevice(name))) throw new Error(`no device named '${name}' in config`);
       if (opts.json) console.log(JSON.stringify({ removed: name }, null, 2));
@@ -525,7 +567,7 @@ async function execute(argv: string[], ctx: Ctx): Promise<void> {
   }
 
   if (command === "use") {
-    const t = await targetArg(args[0], { ...ctx, interactive: false });
+    const t = await targetArg(args.join(" ") || undefined, { ...ctx, interactive: false });
     ctx.defaultTarget = t;
     console.log(`Current device: ${t}`);
     return;
@@ -534,7 +576,7 @@ async function execute(argv: string[], ctx: Ctx): Promise<void> {
   const client = new WfracClient(await loadIdentity());
 
   if (command === "status") {
-    const target = args[0];
+    const target = args.join(" ") || undefined;
     if (!target || target === "all") {
       let targets = await configuredTargets();
       if (targets.length === 0) {
@@ -564,22 +606,36 @@ async function execute(argv: string[], ctx: Ctx): Promise<void> {
   }
 
   if (command === "device-info") {
-    const t = await resolveTarget(await targetArg(args[0], ctx));
+    const targetStr = args.join(" ") || undefined;
+    const t = await resolveTarget(await targetArg(targetStr, ctx));
     const info = await client.deviceInfo(t.ip);
     if (opts.json)
-      console.log(JSON.stringify({ target: t.name ?? args[0], ip: t.ip, ...info }, null, 2));
+      console.log(JSON.stringify({ target: t.name ?? targetStr, ip: t.ip, ...info }, null, 2));
     else
       console.log(
-        `${t.name ?? args[0]} (${t.ip})  airconId=${info.airconId} mac=${info.macAddress ?? "?"} apMode=${info.apMode ?? "?"}`,
+        `${t.name ?? targetStr} (${t.ip})  airconId=${info.airconId} mac=${info.macAddress ?? "?"} apMode=${info.apMode ?? "?"}`,
       );
     return;
   }
 
   const writeCommands = ["on", "off", "temp", "mode", "fan"];
   if (writeCommands.includes(command)) {
-    const target = await targetArg(args[0], ctx);
+    // Device names may contain spaces: on/off take the whole remainder as
+    // the target; temp/mode/fan take the last arg as the value.
+    let targetStr: string | undefined;
+    let value: string | undefined;
+    if (command === "on" || command === "off") {
+      targetStr = args.join(" ") || undefined;
+    } else if (args.length >= 2) {
+      value = args[args.length - 1];
+      targetStr = args.slice(0, -1).join(" ");
+    } else if (args.length === 1 && ctx.defaultTarget) {
+      value = args[0];
+    } else if (args.length === 1) {
+      targetStr = args[0];
+    }
+    const target = await targetArg(targetStr, ctx);
     const t = await resolveTarget(target);
-    let value = args[1];
     if (
       value === undefined &&
       command !== "on" &&
